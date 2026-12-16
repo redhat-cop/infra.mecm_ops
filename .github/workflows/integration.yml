@@ -1,0 +1,159 @@
+---
+# Integration workflow modeled on the vmware.vmware collection's
+# ansible-integration.yaml, adapted for the Windows/MECM integration targets
+# and simplified to a single job.
+#
+# The tests need a reachable MECM lab, described by the MECM_HOSTNAME,
+# MECM_USERNAME and MECM_PASSWORD secrets. Until those secrets are configured
+# this workflow is a stub: the first step detects that they are missing and
+# every other step is skipped, so the workflow succeeds as a no-op. The job
+# itself always runs, so it can be used as a required status check for branch
+# protection.
+#
+# To enable the tests:
+# 1. Create the eco-mecm environment in repository settings with required
+#    reviewers. Until it is created, GitHub auto-creates the referenced
+#    environment with no protection rules and no secrets, so the workflow
+#    no-ops.
+# 2. Add the MECM_HOSTNAME, MECM_USERNAME and MECM_PASSWORD secrets.
+# 3. If the hosted runners cannot reach the lab over WinRM, switch to a
+#    self-hosted runner with network access to it.
+name: Integration
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+  push:
+    branches:
+      - main
+      - stable-*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Update these to change the controller Python and ansible-core used for
+  # change detection. ansible-core must support this Python version and
+  # satisfy requires_ansible in meta/runtime.yml.
+  PYTHON_VERSION: "3.12"
+  # Installed with ~=, so patch releases within this minor are allowed.
+  ANSIBLE_CORE_VERSION: "2.20"
+
+jobs:
+  integration:
+    # The hosted runners must be able to reach the MECM lab over WinRM;
+    # switch to a self-hosted runner if they cannot.
+    runs-on: ubuntu-latest
+    # This environment requires approval to prevent abuse of the MECM lab. It
+    # gates the whole job so you only need to approve the workflow once, and
+    # can then re-run it if there are failures. If new changes are pushed,
+    # approval is required again.
+    environment: eco-mecm
+    steps:
+      - name: Check MECM lab configuration
+        id: check-mecm
+        env:
+          MECM_HOSTNAME: ${{ secrets.MECM_HOSTNAME }}
+          MECM_USERNAME: ${{ secrets.MECM_USERNAME }}
+          MECM_PASSWORD: ${{ secrets.MECM_PASSWORD }}
+        run: |
+          if [ -n "$MECM_HOSTNAME" ] && [ -n "$MECM_USERNAME" ] && [ -n "$MECM_PASSWORD" ]; then
+            echo "MECM lab environment variables are configured."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "MECM_HOSTNAME, MECM_USERNAME or MECM_PASSWORD is not configured; skipping integration tests (no-op)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repo
+        if: steps.check-mecm.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Check out into the collection path so ansible-test resolves the
+          # collection, and fetch full history so --changed can diff against base.
+          path: ansible_collections/infra/mecm_ops
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          allow-unsafe-pr-checkout: true
+
+      - name: Set up Python
+        if: steps.check-mecm.outputs.ready == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install ansible-core
+        if: steps.check-mecm.outputs.ready == 'true'
+        run: >-
+          pip install --only-binary=:all: "ansible-core~=${ANSIBLE_CORE_VERSION}"
+
+      - name: List affected integration targets
+        if: steps.check-mecm.outputs.ready == 'true'
+        working-directory: ansible_collections/infra/mecm_ops
+        run: |
+          set -euo pipefail
+
+          # Global paths affect every target (or ansible-test cannot model
+          # them), so a change to any of these forces the full suite to run.
+          # The shared prepare_tests helper role is pulled in via meta/main.yml
+          # dependencies, which ansible-test change detection does not follow,
+          # and the inventory template affects every target's connection.
+          GLOBAL_RE='^(\.github/|Makefile$|tests/integration/(requirements|generate_inventory|inventory\.winrm\.tpl)|tests/integration/targets/prepare_tests/)'
+
+          run_all=false
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request_target" ]; then
+            # Pushes and manual runs have no pull request to diff against, so
+            # run everything.
+            run_all=true
+          else
+            # Make the base branch available locally for both the diff below
+            # and ansible-test's --base-branch.
+            git fetch origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            if git diff --name-only "origin/${BASE_REF}...HEAD" | grep -qE "${GLOBAL_RE}"; then
+              run_all=true
+            fi
+          fi
+
+          if [ "${run_all}" = "true" ]; then
+            echo "Running all integration targets."
+            ansible-test windows-integration --list-targets > targets.txt
+          else
+            echo "Detecting integration targets changed against ${BASE_REF}."
+            # Recreate the base branch locally so --base-branch can resolve it.
+            git branch -f "${BASE_REF}" "origin/${BASE_REF}"
+            git checkout -B "pr-${PR_NUMBER}"
+            ansible-test windows-integration --list-targets --changed \
+              --base-branch "${BASE_REF}" > targets.txt
+          fi
+
+          echo "Selected targets:"
+          cat targets.txt
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
+      - name: Run integration tests
+        if: steps.check-mecm.outputs.ready == 'true'
+        working-directory: ansible_collections/infra/mecm_ops
+        env:
+          MECM_HOSTNAME: ${{ secrets.MECM_HOSTNAME }}
+          MECM_USERNAME: ${{ secrets.MECM_USERNAME }}
+          MECM_PASSWORD: ${{ secrets.MECM_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          targets="$(tr '\n' ' ' < targets.txt)"
+          if [ -z "${targets// /}" ]; then
+            echo "No integration targets selected; nothing to run."
+            exit 0
+          fi
+
+          # "make integration" generates tests/integration/inventory.winrm from
+          # the MECM_* environment variables, installs the collection and its
+          # requirements, then runs ansible-test windows-integration.
+          make integration CLI_ARGS="${targets}"
